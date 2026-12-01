@@ -661,14 +661,18 @@ def submitTask(sub_name, task_config, schedd=None, ssh_host=None, ssh_key=None):
 
 
 def writeMonitorPipeline(task_configs, filename, merge_dir=None, keep_parts=True, cleanup=True,
-                         ):
+                         merge_image=None, merge_tags=None, monitor_image=None):
     """Write a GitLab child-pipeline file with one monitor job per submitted task.
 
     With merge_dir, every task also gets a separate 'merge-<task>' job in a later stage. It runs
     whether the monitor job succeeded or failed (when: always), on its own image/tags (merge_image,
     merge_tags) since hadd is not available on the monitor image. It hadds the task's output into
     <merge_dir>/<version>/<task>.root and (cleanup) removes the task's conf/ and logs/ directories."""
-    monitor_image = 'gitlab-registry.cern.ch/cms-cloud/cmssw-docker/al8-cms:latest'
+    # Image strings are written to the YAML as-is, so '$MY_IMAGE_VAR' is expanded by GitLab
+    # (project/group CI variable) when the child pipeline runs.
+    monitor_image = (monitor_image or os.environ.get('MONITOR_IMAGE')
+                     or 'gitlab-registry.cern.ch/cms-cloud/cmssw-docker/al9-cms:latest')
+    merge_image = merge_image or os.environ.get('MERGE_IMAGE')
     jobs = {'default': {'before_script': [MONITOR_BEFORE_SCRIPT]}}
     if merge_dir:
         jobs['stages'] = ['monitor', 'merge']
@@ -679,7 +683,7 @@ def writeMonitorPipeline(task_configs, filename, merge_dir=None, keep_parts=True
         job = {
             'tags': ['k8s-cvmfs'],
             'image': monitor_image,
-            'timeout': '2d',
+            'timeout': '1h',
             'variables': {
                 'TASK': task.task_name,
                 'CONDOR_LOG_DIR': getCondorLogDir(task),
@@ -695,8 +699,8 @@ def writeMonitorPipeline(task_configs, filename, merge_dir=None, keep_parts=True
                 'stage': 'merge',
                 'needs': ['monitor-{}'.format(safeJobName(task.task_name))],
                 'when': 'always',  # also after a failed/timed-out monitor job
-                'tags': ['cern-nextgen-gpu'],
-                'image': 'gitlab-registry.cern.ch/cms-cloud/cmssw-docker/al9-cms:latest',
+                'tags': merge_tags or ['cern-nextgen-gpu'],
+                'image': merge_image or monitor_image,
                 'timeout': '3h',
                 'variables': {
                     'TASK': task.task_name,
@@ -1122,6 +1126,14 @@ def main():
     parser.add_option("--merge-dir", dest="MERGE_DIR", default=None,
                       help="with --monitor-yaml: after the jobs finish, hadd each task's output into "
                            "<merge-dir>/<version>/<task>.root and clean up its conf/ and logs/")
+    parser.add_option("--merge-image", dest="MERGE_IMAGE", default=None,
+                      help="docker image for the merge jobs; must provide hadd (default: $MERGE_IMAGE from the "
+                           "environment, else the monitor image). A literal '$VAR' is expanded by GitLab at run time")
+    parser.add_option("--monitor-image", dest="MONITOR_IMAGE", default=None,
+                      help="docker image for the monitor jobs (default: $MONITOR_IMAGE from the environment, "
+                           "else the al9-cms image). A literal '$VAR' is expanded by GitLab at run time")
+    parser.add_option("--merge-tags", dest="MERGE_TAGS", default=None,
+                      help="comma-separated runner tags for the merge jobs (default: k8s-cvmfs)")
     parser.add_option("--delete-parts", dest="DELETE_PARTS", action="store_true", default=False,
                       help="with --merge-dir: also delete the per-job root files after a verified merge")
     parser.add_option("--no-cleanup", dest="NO_CLEANUP", action="store_true", default=False,
@@ -1203,7 +1215,8 @@ def main():
     elif opt.MONITOR_YAML:
         writeMonitorPipeline(task_configs, opt.MONITOR_YAML, opt.MERGE_DIR,
                              keep_parts=not opt.DELETE_PARTS, cleanup=not opt.NO_CLEANUP,
-                            )
+                             merge_image=opt.MERGE_IMAGE, monitor_image=opt.MONITOR_IMAGE,
+                             merge_tags=opt.MERGE_TAGS.split(',') if opt.MERGE_TAGS else None)
 
 if __name__ == "__main__":
     main()
