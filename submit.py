@@ -42,39 +42,107 @@ def retryIO(fn, *args, what='', tries=5, **kwargs):
             time.sleep(delay)
 
 
-def writeText(path, text):
-    """Write a text file with retries, and verify its size afterwards.
+# --- writing into EOS -----------------------------------------------------------------
+# Files written through the EOS FUSE mount are flushed asynchronously: close() and a later
+# stat() can both succeed on the local cache while the file on the EOS servers ends up empty.
+# For paths under /eos we therefore upload with xrdcp (synchronous, reports failures) and
+# verify the size on the EOS server itself with xrdfs stat, not through the mount.
 
-    A failed flush on an EOS FUSE mount can leave an empty file without any error, so the
-    result is checked and the write repeated if the size on disk is wrong."""
-    expected = len(text.encode())
-    def _write():
-        with open(path, 'w') as f:
-            f.write(text)
-        size = os.path.getsize(path)
-        if size != expected:
-            raise OSError(5, 'size mismatch after writing {} ({} bytes, expected {})'.format(path, size, expected))
-    retryIO(_write, what='writing {}'.format(path))
+def eosHost(path):
+    path = os.path.abspath(path)
+    if path.startswith('/eos/cms/'):
+        return 'eoscms.cern.ch'
+    if path.startswith('/eos/user/'):
+        return 'eosuser.cern.ch'
+    return None
+
+
+def eosServerSize(path):
+    """Size of a file as the EOS server reports it (None if it cannot be determined)."""
+    host = eosHost(path)
+    if host is None or shutil.which('xrdfs') is None:
+        return None
+    r = subprocess.run(['xrdfs', host, 'stat', os.path.abspath(path)],
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
+    m = re.search(r'^Size:\s+(\d+)', r.stdout, re.M)
+    return int(m.group(1)) if (r.returncode == 0 and m) else None
+
+
+def putFile(local, dst):
+    """Copy a local file to dst. Under /eos: xrdcp + server-side size check."""
+    expected = os.path.getsize(local)
+    if expected == 0:
+        print('   ERROR: refusing to write the empty file {}'.format(dst))
+        sys.exit(14)
+    host = eosHost(dst)
+    use_xrd = host is not None and shutil.which('xrdcp') is not None
+
+    def _put():
+        if use_xrd:
+            r = subprocess.run(['xrdcp', '--force', '--path', '--silent', local,
+                                'root://{}/{}'.format(host, os.path.abspath(dst))],
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
+            if r.returncode != 0:
+                raise OSError(5, 'xrdcp failed for {}: {}'.format(dst, r.stderr.strip()))
+        else:
+            shutil.copy(local, dst)
+        # the size must be right where it counts: on the server (poll briefly)
+        import time
+        for _ in range(6):
+            size = eosServerSize(dst)
+            if size is None:  # not on EOS, or no xrdfs: fall back to the local view
+                size = os.path.getsize(dst)
+            if size == expected:
+                return
+            time.sleep(5)
+        raise OSError(5, 'size mismatch for {} (server has {} bytes, expected {})'.format(dst, size, expected))
+    retryIO(_put, what='writing {}'.format(dst))
+
+
+def writeText(path, text):
+    """Write a text file (via a local temp file, then putFile)."""
+    import tempfile
+    with tempfile.NamedTemporaryFile('w', suffix=os.path.basename(path), delete=False) as f:
+        f.write(text)
+        tmp = f.name
+    try:
+        putFile(tmp, path)
+    finally:
+        os.remove(tmp)
 
 
 def copyFile(src, dst):
-    """Copy a file with retries and verify that the copy has the same size."""
-    expected = os.path.getsize(src)
-    if expected == 0:
-        # an empty source would pass the size check below, but is never what we want here
-        print('   ERROR: source file {} is empty - not copying it to {}'.format(src, dst))
-        sys.exit(14)
-    def _copy():
-        shutil.copy(src, dst)
-        size = os.path.getsize(dst)
-        if size != expected:
-            raise OSError(5, 'size mismatch after copying {} -> {} ({} bytes, expected {})'.format(
-                src, dst, size, expected))
-    retryIO(_copy, what='copying {} -> {}'.format(src, dst))
+    putFile(src, dst)
 
 
 def chmodFile(path, mode):
-    retryIO(os.chmod, path, mode, what='chmod {}'.format(path))
+    host = eosHost(path)
+    if host is not None and shutil.which('xrdfs') is not None:
+        perms = ''.join(c if mode & (1 << (8 - i)) else '-' for i, c in enumerate('rwxrwxrwx'))
+        def _chmod():
+            r = subprocess.run(['xrdfs', host, 'chmod', os.path.abspath(path), perms],
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
+            if r.returncode != 0:
+                raise OSError(5, 'xrdfs chmod failed for {}: {}'.format(path, r.stderr.strip()))
+        retryIO(_chmod, what='chmod {}'.format(path))
+    else:
+        retryIO(os.chmod, path, mode, what='chmod {}'.format(path))
+
+
+def checkTaskFiles(task_dir):
+    """Final check: no file in conf/ may be empty on the EOS server."""
+    bad = []
+    conf = os.path.join(task_dir, 'conf')
+    for name in sorted(os.listdir(conf)):
+        p = os.path.join(conf, name)
+        size = eosServerSize(p)
+        if size is None:
+            size = os.path.getsize(p)
+        if size == 0:
+            bad.append(p)
+    if bad:
+        print('   ERROR: empty files in the task configuration:\n     ' + '\n     '.join(bad))
+        sys.exit(15)
 
 
 def parse_yaml(filename):
@@ -631,6 +699,7 @@ def createTaskSetup(task_config, config_file, initialdir=None):
         createJobSandbox(params)
         createCondorConfig(mode, params, initialdir)
         createJobExecutable(mode, params)
+        checkTaskFiles(task_config.task_dir)
     else:
         # FIXME: should throw an error if more than 1 step used with crab
         copyFile(task_config.cmssw_configs[0]['cmssw_config'], '{}/conf/input_cfg.py'.format(task_config.task_dir))
