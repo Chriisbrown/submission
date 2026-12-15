@@ -43,15 +43,34 @@ def retryIO(fn, *args, what='', tries=5, **kwargs):
 
 
 def writeText(path, text):
-    """Write a text file, with retries (the whole write is repeated, so it is idempotent)."""
+    """Write a text file with retries, and verify its size afterwards.
+
+    A failed flush on an EOS FUSE mount can leave an empty file without any error, so the
+    result is checked and the write repeated if the size on disk is wrong."""
+    expected = len(text.encode())
     def _write():
         with open(path, 'w') as f:
             f.write(text)
+        size = os.path.getsize(path)
+        if size != expected:
+            raise OSError(5, 'size mismatch after writing {} ({} bytes, expected {})'.format(path, size, expected))
     retryIO(_write, what='writing {}'.format(path))
 
 
 def copyFile(src, dst):
-    retryIO(shutil.copy, src, dst, what='copying {} -> {}'.format(src, dst))
+    """Copy a file with retries and verify that the copy has the same size."""
+    expected = os.path.getsize(src)
+    if expected == 0:
+        # an empty source would pass the size check below, but is never what we want here
+        print('   ERROR: source file {} is empty - not copying it to {}'.format(src, dst))
+        sys.exit(14)
+    def _copy():
+        shutil.copy(src, dst)
+        size = os.path.getsize(dst)
+        if size != expected:
+            raise OSError(5, 'size mismatch after copying {} -> {} ({} bytes, expected {})'.format(
+                src, dst, size, expected))
+    retryIO(_copy, what='copying {} -> {}'.format(src, dst))
 
 
 def chmodFile(path, mode):
