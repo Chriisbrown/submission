@@ -23,6 +23,41 @@ import yaml
 MONITOR_BEFORE_SCRIPT = 'echo "$AUTO_DEVOPS_CERNBOX_PASS" | kinit "$AUTO_DEVOPS_CERNBOX_USER@CERN.CH"'
 
 
+def retryIO(fn, *args, what='', tries=5, **kwargs):
+    """Call fn(*args, **kwargs), retrying on OSError with a growing delay.
+
+    Writes to an EOS FUSE mount occasionally fail with transient errors such as
+    [Errno 121] Remote I/O error (often only reported when the file is closed)."""
+    import time
+    for attempt in range(1, tries + 1):
+        try:
+            return fn(*args, **kwargs)
+        except OSError as e:
+            if attempt == tries:
+                print('   ERROR: giving up on {} after {} attempts: {}'.format(what or fn.__name__, tries, e))
+                raise
+            delay = 2 ** attempt
+            print('   WARNING: {} failed ({}), retrying in {}s ({}/{})'.format(
+                what or fn.__name__, e, delay, attempt, tries - 1))
+            time.sleep(delay)
+
+
+def writeText(path, text):
+    """Write a text file, with retries (the whole write is repeated, so it is idempotent)."""
+    def _write():
+        with open(path, 'w') as f:
+            f.write(text)
+    retryIO(_write, what='writing {}'.format(path))
+
+
+def copyFile(src, dst):
+    retryIO(shutil.copy, src, dst, what='copying {} -> {}'.format(src, dst))
+
+
+def chmodFile(path, mode):
+    retryIO(os.chmod, path, mode, what='chmod {}'.format(path))
+
+
 def parse_yaml(filename):
     with open(filename, 'r') as stream:
         loader = getattr(yaml, 'FullLoader', None)
@@ -455,9 +490,7 @@ def createJobConfig(mode, params, step_name=None, in_file=None, out_file=None):
                     print(line)
             sys.exit(20)
 
-        job_config_file = open(os.path.join(params['TEMPL_TASKCONFDIR'], f'job_config{step_name_str}_{job_idx}.py'), 'w')
-        job_config_file.write(custom_template)
-        job_config_file.close()
+        writeText(os.path.join(params['TEMPL_TASKCONFDIR'], f'job_config{step_name_str}_{job_idx}.py'), custom_template)
 
 
 def createCondorConfig(mode, params, initialdir=None):
@@ -490,9 +523,7 @@ def createCondorConfig(mode, params, initialdir=None):
             condor_template = initialdir_line + '\n' + condor_template
 
     check_substitution_complete(condor_template)
-    condor_file = open(os.path.join(params['TEMPL_TASKCONFDIR'], 'condorSubmit.sub'), 'w')
-    condor_file.write(condor_template)
-    condor_file.close()
+    writeText(os.path.join(params['TEMPL_TASKCONFDIR'], 'condorSubmit.sub'), condor_template)
 
 
 def createJobExecutable(mode, params):
@@ -500,21 +531,17 @@ def createJobExecutable(mode, params):
     default_template_name = 'templates/run_{}.sh'.format('DEFAULT')
     if not os.path.isfile(run_template_name):
         run_template_name = default_template_name
-    shutil.copy(run_template_name, '{}/run.sh'.format(params['TEMPL_TASKCONFDIR']))
-    shutil.copy('templates/copy_files.sh', '{}/copy_files.sh'.format(params['TEMPL_TASKDIR']))
-    os.chmod(os.path.join(params['TEMPL_TASKDIR'], 'copy_files.sh'),  0o754)
-    shutil.copy('templates/cmssw_setup.sh', '{}/cmssw_setup.sh'.format(params['TEMPL_TASKBASEDIR']))
-    os.chmod(os.path.join(params['TEMPL_TASKBASEDIR'], 'cmssw_setup.sh'),  0o754)
-    params_file = open(os.path.join(params['TEMPL_TASKCONFDIR'], 'params.sh'), 'w')
+    copyFile(run_template_name, '{}/run.sh'.format(params['TEMPL_TASKCONFDIR']))
+    copyFile('templates/copy_files.sh', '{}/copy_files.sh'.format(params['TEMPL_TASKDIR']))
+    chmodFile(os.path.join(params['TEMPL_TASKDIR'], 'copy_files.sh'),  0o754)
+    copyFile('templates/cmssw_setup.sh', '{}/cmssw_setup.sh'.format(params['TEMPL_TASKBASEDIR']))
+    chmodFile(os.path.join(params['TEMPL_TASKBASEDIR'], 'cmssw_setup.sh'),  0o754)
     templs_keys = [key for key in list(params.keys()) if 'TEMPL_' in key]
+    params_text = ''
     for key in templs_keys:
-        # print(key)
-        # print(str(params[key]))
-        # print(str(params[key]).encode("unicode_escape").decode())
         if(key != 'TEMPL_CUSTOMIZE'):
-            params_file.write('{}={}\n'.format(key.split('_')[1], str(params[key]).encode("unicode_escape").decode()))
-    
-    params_file.close()
+            params_text += '{}={}\n'.format(key.split('_')[1], str(params[key]).encode("unicode_escape").decode())
+    writeText(os.path.join(params['TEMPL_TASKCONFDIR'], 'params.sh'), params_text)
 
 
 def createCrabConfig(mode, params):
@@ -535,9 +562,7 @@ def createCrabConfig(mode, params):
         crab_template = '\n'.join(crab_template_lines)
 
     check_substitution_complete(crab_template)
-    crab_file = open(os.path.join(params['TEMPL_TASKCONFDIR'], 'crab.py'), 'w')
-    crab_file.write(crab_template)
-    crab_file.close()
+    writeText(os.path.join(params['TEMPL_TASKCONFDIR'], 'crab.py'), crab_template)
 
 
 def createTaskSetup(task_config, config_file, initialdir=None):
@@ -545,9 +570,9 @@ def createTaskSetup(task_config, config_file, initialdir=None):
     pwd = os.environ["PWD"]
     if not os.path.exists(task_config.task_dir):
         print("   creating task directory {}".format(task_config.task_dir))
-        os.makedirs(task_config.task_dir)
-        os.mkdir(task_config.task_dir+'/conf/')
-        os.mkdir(task_config.task_dir+'/logs/')
+        retryIO(os.makedirs, task_config.task_dir, what='creating {}'.format(task_config.task_dir))
+        retryIO(os.makedirs, task_config.task_dir+'/conf/', exist_ok=True, what='creating conf/')
+        retryIO(os.makedirs, task_config.task_dir+'/logs/', exist_ok=True, what='creating logs/')
 
     if not os.path.exists(task_config.output_dir):
         try:
@@ -580,7 +605,7 @@ def createTaskSetup(task_config, config_file, initialdir=None):
             else:
                 out_file = None
 
-            shutil.copy(config['cmssw_config'], f'{task_config.task_dir}/conf/input{step_name_str_}_cfg.py')
+            copyFile(config['cmssw_config'], f'{task_config.task_dir}/conf/input{step_name_str_}_cfg.py')
             createJobConfig(config['mode'], params, step_name, previous_step_out_file, out_file)
             previous_step_out_file = f'file:{out_file}'
 
@@ -589,7 +614,7 @@ def createTaskSetup(task_config, config_file, initialdir=None):
         createJobExecutable(mode, params)
     else:
         # FIXME: should throw an error if more than 1 step used with crab
-        shutil.copy(task_config.cmssw_configs[0]['cmssw_config'], '{}/conf/input_cfg.py'.format(task_config.task_dir))
+        copyFile(task_config.cmssw_configs[0]['cmssw_config'], '{}/conf/input_cfg.py'.format(task_config.task_dir))
         createCrabConfig(mode, params)
     return
 
@@ -671,7 +696,7 @@ def writeMonitorPipeline(task_configs, filename, merge_dir=None, keep_parts=True
     # Image strings are written to the YAML as-is, so '$MY_IMAGE_VAR' is expanded by GitLab
     # (project/group CI variable) when the child pipeline runs.
     monitor_image = (monitor_image or os.environ.get('MONITOR_IMAGE')
-                     or 'gitlab-registry.cern.ch/cms-cloud/cmssw-docker/al9-cms:latest')
+                     or 'gitlab-registry.cern.ch/cms-cloud/cmssw-docker/al8-cms:latest')
     merge_image = merge_image or os.environ.get('MERGE_IMAGE')
     jobs = {'default': {'before_script': [MONITOR_BEFORE_SCRIPT]}}
     if merge_dir:
@@ -683,12 +708,15 @@ def writeMonitorPipeline(task_configs, filename, merge_dir=None, keep_parts=True
         job = {
             'tags': ['k8s-cvmfs'],
             'image': monitor_image,
-            'timeout': '5d',
+            'timeout': '1h',
             'variables': {
                 'TASK': task.task_name,
                 'CONDOR_LOG_DIR': getCondorLogDir(task),
             },
             'script': ['bash scripts/monitor_condor.sh "$CONDOR_LOG_DIR"'],
+            # exit code 1 = some condor jobs failed/aborted: show the job as a warning (orange),
+            # not as an error. Any other failure (e.g. the 1h timeout) is still an error.
+            'allow_failure': {'exit_codes': [1]},
         }
         if merge_dir:
             job['stage'] = 'monitor'
@@ -701,7 +729,7 @@ def writeMonitorPipeline(task_configs, filename, merge_dir=None, keep_parts=True
                 'when': 'always',  # also after a failed/timed-out monitor job
                 'tags': merge_tags or ['cern-nextgen-gpu'],
                 'image': merge_image or monitor_image,
-                'timeout': '3h',
+                'timeout': '5d',
                 'variables': {
                     'TASK': task.task_name,
                     'CONDOR_LOG_DIR': getCondorLogDir(task),
@@ -713,6 +741,8 @@ def writeMonitorPipeline(task_configs, filename, merge_dir=None, keep_parts=True
                     'CLEANUP': '1' if cleanup else '0',
                 },
                 'script': ['bash scripts/postprocess_condor.sh'],
+                # exit code 10 = partial merge because some condor jobs failed: warning only
+                'allow_failure': {'exit_codes': [10]},
             }
         n_jobs += 1
     if n_jobs == 0:  # a child pipeline with no jobs is an error
@@ -1131,7 +1161,7 @@ def main():
                            "environment, else the monitor image). A literal '$VAR' is expanded by GitLab at run time")
     parser.add_option("--monitor-image", dest="MONITOR_IMAGE", default=None,
                       help="docker image for the monitor jobs (default: $MONITOR_IMAGE from the environment, "
-                           "else the al9-cms image). A literal '$VAR' is expanded by GitLab at run time")
+                           "else the al8-cms image). A literal '$VAR' is expanded by GitLab at run time")
     parser.add_option("--merge-tags", dest="MERGE_TAGS", default=None,
                       help="comma-separated runner tags for the merge jobs (default: k8s-cvmfs)")
     parser.add_option("--delete-parts", dest="DELETE_PARTS", action="store_true", default=False,
