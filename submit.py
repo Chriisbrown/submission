@@ -796,7 +796,7 @@ def writeMonitorPipeline(task_configs, filename, merge_dir=None, keep_parts=True
         job = {
             'tags': ['k8s-cvmfs'],
             'image': monitor_image,
-            'timeout': '1h',
+            'timeout': '5d',
             'variables': {
                 'TASK': task.task_name,
                 'CONDOR_LOG_DIR': getCondorLogDir(task),
@@ -817,7 +817,7 @@ def writeMonitorPipeline(task_configs, filename, merge_dir=None, keep_parts=True
                 'when': 'always',  # also after a failed/timed-out monitor job
                 'tags': merge_tags or ['cern-nextgen-gpu'],
                 'image': merge_image or monitor_image,
-                'timeout': '5d',
+                'timeout': '3h',
                 'variables': {
                     'TASK': task.task_name,
                     'CONDOR_LOG_DIR': getCondorLogDir(task),
