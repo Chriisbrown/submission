@@ -21,6 +21,8 @@ import yaml
 # Reference CI/CD variables rather than literal secrets: the generated
 # monitor-pipeline.yml is a downloadable artifact.
 MONITOR_BEFORE_SCRIPT = 'echo "$AUTO_DEVOPS_CERNBOX_PASS" | kinit "$AUTO_DEVOPS_CERNBOX_USER@CERN.CH"'
+LOCAL_SITE = 'T2_CH_CERN'
+GLOBAL_REDIRECTOR = 'root://cms-xrd-global.cern.ch/'
 
 
 def retryIO(fn, *args, what='', tries=5, **kwargs):
@@ -396,7 +398,12 @@ def getJobParams(mode, task_conf):
                 input_files = [protocol+os.path.join(task_conf.input_directory, file_name) for file_name in os.listdir(task_conf.input_directory) if file_name.endswith('.root')]
             elif hasattr(task_conf, 'input_dataset'):
                 print(('Reading input files from dataset: {}'.format(task_conf.input_dataset)))
-                input_files = getFilesForDataset(task_conf.input_dataset, site='T2_CH_CERN')
+                # input_site: DAS site whose files are used (default T2_CH_CERN); null = every site.
+                site = getattr(task_conf, 'input_site', LOCAL_SITE)
+                input_files = getFilesForDataset(task_conf.input_dataset, site=site)
+                if site != LOCAL_SITE:
+                    local_files = set(getFilesForDataset(task_conf.input_dataset, site=LOCAL_SITE))
+                    input_files = [f if f in local_files else GLOBAL_REDIRECTOR + f for f in input_files]
             elif hasattr(task_conf, 'input_files'):
                 print(('Reading input files : {}'.format(task_conf.input_files)))
                 input_files = task_conf.input_files
